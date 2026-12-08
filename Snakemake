@@ -1,0 +1,164 @@
+
+# ==========================================
+# 1. Global Configuration and Automatic Sample Detection
+# ==========================================
+SAMPLES, = glob_wildcards("raw_data/{sample}_R1_001.fastq.gz")
+# print("Detected samples:", SAMPLES)
+
+# Please modify to your actual reference genome paths
+STAR_INDEX = "ref/STAR_INDEX"
+GTF_FILE = "ref/Homo_sapiens.GRCh38.100.gtf"
+
+# ==========================================
+# 2. Target Rule (rule all)
+# ==========================================
+
+rule all:
+    input:
+        expand("results/fastqc_raw/{sample}_R{read}_001_fastqc.html", sample=SAMPLES, read=["1", "2"]),
+        expand("results/trimmed/{sample}_R1_001_val_1.fq.gz", sample=SAMPLES),
+        expand("results/trimmed/{sample}_R2_001_val_2.fq.gz", sample=SAMPLES),
+        expand("results/fastqc_trimmed/{sample}_R{read}_001_val_{read}_fastqc.html", sample=SAMPLES, read=["1", "2"]),
+        expand("results/star/{sample}.Aligned.sortedByCoord.out.bam", sample=SAMPLES),
+        expand("results/star/{sample}.Aligned.sortedByCoord.out.bam.bai", sample=SAMPLES),
+        "results/counts/all_samples_counts.txt"
+
+# ==========================================
+# 3. Quality Control: FastQC
+# ==========================================
+
+rule fastqc_raw:
+    input:
+        r1 = "raw_data/{sample}_R1_001.fastq.gz",
+        r2 = "raw_data/{sample}_R2_001.fastq.gz"
+    output:
+        html1 = "results/fastqc_raw/{sample}_R1_001_fastqc.html",
+        zip1 = "results/fastqc_raw/{sample}_R1_001_fastqc.zip",
+        html2 = "results/fastqc_raw/{sample}_R2_001_fastqc.html",
+        zip2 = "results/fastqc_raw/{sample}_R2_001_fastqc.zip"
+    threads: 2
+    log:
+        "logs/fastqc/{sample}.log"
+    shell:
+        """
+        fastqc -t {threads} --outdir results/fastqc_raw {input.r1} {input.r2} > {log} 2>&1
+        """
+
+# ===============================================
+# 4. Adapter Trimming and Filtering: Trim Galore
+# ===============================================
+rule trim_galore:
+    input:
+        r1 = "raw_data/{sample}_R1_001.fastq.gz",
+        r2 = "raw_data/{sample}_R2_001.fastq.gz"
+    output:
+        r1_val = "results/trimmed/{sample}_R1_001_val_1.fq.gz",
+        r2_val = "results/trimmed/{sample}_R2_001_val_2.fq.gz"
+    params:
+        outdir = "results/trimmed"
+    threads: 4
+    log:
+        "logs/trim_galore/{sample}.log"
+    shell:
+        """
+        trim_galore --paired --quality 20 --phred33 --length 20 \
+            --cores {threads} \
+            --output_dir {params.outdir} \
+            {input.r1} {input.r2} > {log} 2>&1
+        """
+
+# ==========================================
+# 5. Post-Trimming Quality Control: FastQC
+# ==========================================
+
+rule fastqc_trimmed:
+    input:
+        r1 = "results/trimmed/{sample}_R1_001_val_1.fq.gz",
+        r2 = "results/trimmed/{sample}_R2_001_val_2.fq.gz"
+    output:
+        html1 = "results/fastqc_trimmed/{sample}_R1_001_val_1_fastqc.html",
+        zip1 = "results/fastqc_trimmed/{sample}_R1_001_val_1_fastqc.zip",
+        html2 = "results/fastqc_trimmed/{sample}_R2_001_val_2_fastqc.html",
+        zip2 = "results/fastqc_trimmed/{sample}_R2_001_val_2_fastqc.zip"
+    threads: 2
+    log:
+        "logs/fastqc_trimmed/{sample}.log"
+    shell:
+        """
+        fastqc -t {threads} --outdir results/fastqc_trimmed {input.r1} {input.r2} > {log} 2>&1
+        """
+
+# ==========================================
+# 6. Sequence Alignment: STAR
+# ==========================================
+
+rule star_align:
+    input:
+        r1 = "results/trimmed/{sample}_R1_001_val_1.fq.gz",
+        r2 = "results/trimmed/{sample}_R2_001_val_2.fq.gz"
+    output:
+        bam = "results/star/{sample}.Aligned.sortedByCoord.out.bam"
+    params:
+        index = STAR_INDEX,
+        prefix = "results/star/{sample}."
+    threads: 12
+    log:
+        "logs/star/{sample}.log"
+    shell:
+        """
+        STAR --runThreadN {threads} \
+            --genomeDir {params.index} \
+            --readFilesIn {input.r1} {input.r2} \
+            --readFilesCommand zcat \
+            --outFileNamePrefix {params.prefix} \
+            --outSAMtype BAM SortedByCoordinate \
+            --outSAMunmapped Within \
+            --outSAMattributes Standard > {log} 2>&1
+        """
+
+# ==========================================
+# 7. BAM Indexing: Samtools
+# ==========================================
+
+rule samtools_index:
+    input:
+        "results/star/{sample}.Aligned.sortedByCoord.out.bam"
+    output:
+        "results/star/{sample}.Aligned.sortedByCoord.out.bam.bai"
+    threads: 4
+    log:
+        "logs/samtools_index/{sample}.log"
+    shell:
+        """
+        samtools index -@ {threads} {input} > {log} 2>&1
+        """
+
+# ================================================
+# 8. Gene Expression Quantification: featureCounts
+# ================================================
+
+rule featurecounts:
+    input:
+        bams = expand("results/star/{sample}.Aligned.sortedByCoord.out.bam", sample=SAMPLES),
+        gtf = GTF_FILE
+    output:
+        counts = "results/counts/all_samples_counts.txt",
+        summary = "results/counts/all_samples_counts.txt.summary"
+    params:
+        # 0 = unstranded, 1 = forward-stranded, 2 = reverse-stranded
+        strand = 0
+    threads: 8
+    log:
+        "logs/featurecounts/featurecounts.log"
+    shell:
+        """
+        featureCounts -T {threads} \
+            -p --countReadPairs \
+            -s {params.strand} \
+            -t exon \
+            -g gene_id \
+            -a {input.gtf} \
+            -o {output.counts} \
+            {input.bams} > {log} 2>&1
+        """
+
